@@ -102,6 +102,172 @@ jobs:
       - name: Run linting
         run: npm run lint
 
+  # AI-assisted PR review. COMMENT-ONLY mode — does NOT block merge
+  # (no job has `needs: ai-review`). Determinism first, AI second:
+  # `needs` on the tests => the job won't run if the gates fail (no tokens wasted).
+  # Runs only on PRs. What it checks: .github/ai-review/review-prompt.txt
+  ai-review:
+    needs: [test-backend, test-frontend]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    # Job-level permissions — apply only to this job, don't touch the deploys.
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether to run AI review
+        id: decide
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_REF"
+          CHANGED="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
+          echo "Changed files:"; echo "$CHANGED"
+
+          # Intent: ticket ID from the branch name (mc- / pcmeet- / pcm-), normalized.
+          TICKET="$(printf '%s' "$HEAD_REF" | grep -oiE '(mc|pcmeet|pcm)-[0-9]+' | head -n1 | tr '[:lower:]' '[:upper:]' || true)"
+          echo "ticket=${TICKET}" >> "$GITHUB_OUTPUT"
+          echo "Detected ticket: ${TICKET:-<none>}"
+
+          # Skip changes that are only: docs / i18n / assets / lockfiles (step 6).
+          CODE="$(printf '%s\n' "$CHANGED" | grep -viE '\.md$|^src/i18n/.*\.json$|(^|/)package-lock\.json$|(^|/)mix\.lock$|\.(png|jpe?g|svg|gif|ico|webp)$|^priv/cldr/|\.pot?$' || true)"
+          if [ -n "$CODE" ]; then
+            echo "should_review=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_review=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=AI review skipped::Change is only docs/i18n/assets/lockfile — review skipped."
+          fi
+
+      # Optional Jira context (background for the model, NOT a gate). Fail-safe:
+      # missing secrets / missing issue / missing epic / API error => no file,
+      # job continues. The branch's ticket key is used as the Jira issue key.
+      - name: Fetch Jira context (best-effort)
+        if: steps.decide.outputs.should_review == 'true' && steps.decide.outputs.ticket != ''
+        continue-on-error: true
+        env:
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          KEY: ${{ steps.decide.outputs.ticket }}
+        run: |
+          set +e  # never abort this step
+          if [ -z "$JIRA_BASE_URL" ] || [ -z "$JIRA_EMAIL" ] || [ -z "$JIRA_TOKEN" ]; then
+            echo "::notice title=Jira skipped::Jira secrets not set — no Jira context."
+            exit 0
+          fi
+
+          # Scoped API tokens authenticate only through the api.atlassian.com
+          # gateway, not the site URL — resolve the cloudId and call through it.
+          CLOUD_ID="$(curl -s --max-time 15 "$JIRA_BASE_URL/_edge/tenant_info" | jq -r '.cloudId // empty' 2>/dev/null)"
+          if [ -z "$CLOUD_ID" ]; then
+            echo "::notice title=Jira skipped::Could not resolve cloudId — no Jira context."
+            exit 0
+          fi
+          API="https://api.atlassian.com/ex/jira/$CLOUD_ID/rest/api/2"
+
+          fetch() {  # $1 = issue key -> prints JSON (empty on failure)
+            curl -s --max-time 20 -u "$JIRA_EMAIL:$JIRA_TOKEN" \
+              -H "Accept: application/json" \
+              "$API/issue/$1?fields=summary,description,parent"
+          }
+          summary() { printf '%s' "$1" | jq -r '.fields.summary // empty' 2>/dev/null; }
+          # description may be a plain string (classic) or ADF JSON (team-managed);
+          # pull the text either way so we always get the body.
+          desc() {
+            printf '%s' "$1" | jq -r '
+              (.fields.description // empty) as $d
+              | if   ($d|type)=="string" then $d
+                elif ($d|type)=="object" then [$d | .. | .text? // empty] | join(" ")
+                else "" end' 2>/dev/null
+          }
+
+          ISSUE="$(fetch "$KEY")"
+          SUMMARY="$(summary "$ISSUE")"
+          if [ -z "$SUMMARY" ]; then
+            echo "::notice title=Jira skipped::Issue $KEY not found/readable — no Jira context."
+            exit 0
+          fi
+
+          {
+            echo "# Jira context for $KEY (background — NOT acceptance gospel)"
+            echo
+            echo "## $KEY — $SUMMARY"
+            DESC="$(desc "$ISSUE")"
+            [ -n "$DESC" ] && { echo; echo "$DESC"; }
+
+            PARENT="$(printf '%s' "$ISSUE" | jq -r '.fields.parent.key // empty' 2>/dev/null)"
+            if [ -n "$PARENT" ]; then
+              PJSON="$(fetch "$PARENT")"
+              PSUM="$(summary "$PJSON")"
+              if [ -n "$PSUM" ]; then
+                echo; echo "## Parent: $PARENT — $PSUM"
+                PDESC="$(desc "$PJSON")"
+                [ -n "$PDESC" ] && { echo; echo "$PDESC"; }
+              fi
+            fi
+          } > jira-context.md
+          echo "Wrote jira-context.md for $KEY${PARENT:+ (+ parent $PARENT)}"
+
+      # Deterministic inputs the agent reads — the diff and the change intent, as
+      # files (no untrusted text inlined into the prompt). Kept as its own step so
+      # the inputs are easy to inspect/change independently of the model run.
+      - name: Prepare review inputs
+        if: steps.decide.outputs.should_review == 'true'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          TICKET: ${{ steps.decide.outputs.ticket }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_REF"
+          git diff --no-color "origin/${BASE_REF}...HEAD" > pr.diff
+          { printf 'ticket: %s\n' "${TICKET:-<none>}"; printf 'pr_title: %s\n' "$PR_TITLE"; } > pr-intent.txt
+          echo "Prepared pr.diff ($(wc -l < pr.diff) lines) and pr-intent.txt"
+
+      # Install the Cursor CLI, run the review (read-only; model = CURSOR_MODEL,
+      # billed to the company's Cursor account), and post one PR comment.
+      # Comment-only: the agent prints Markdown; we post it deterministically via gh.
+      # The static prompt lives in .github/ai-review/review-prompt.txt.
+      - name: Run AI review (Cursor, comment-only)
+        if: steps.decide.outputs.should_review == 'true'
+        env:
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+          CURSOR_MODEL: ${{ vars.CURSOR_MODEL || 'auto' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          # Install the Cursor CLI on the runner (installs into ~/.local/bin).
+          curl https://cursor.com/install -fsS | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          BIN="$(command -v cursor-agent || command -v agent)"
+
+          # Review -> review.md. The agent reads pr.diff, pr-intent.txt,
+          # jira-context.md and the changed files. `-f` trusts the workspace
+          # (required for non-interactive runs); the prompt keeps it read-only.
+          "$BIN" -f -p "$(cat .github/ai-review/review-prompt.txt)" \
+            --model "$CURSOR_MODEL" \
+            --output-format text > review.md || true
+
+          # Post (or update) one PR comment. Never blocks: empty output -> nothing.
+          if [ -s review.md ]; then
+            gh pr comment "$PR_NUMBER" --edit-last --create-if-none --body-file review.md \
+              || gh pr comment "$PR_NUMBER" --body-file review.md
+          else
+            echo "::notice title=AI review::No review output produced — nothing posted."
+          fi
+
   # Build for PRs (without push) - used for E2E testing
   build-pr:
     needs: [test-frontend, test-backend]
